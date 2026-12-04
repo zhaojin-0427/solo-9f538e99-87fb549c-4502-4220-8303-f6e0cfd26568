@@ -48,6 +48,8 @@
         <span class="legend-item"><i class="sw sw-sel"></i>本次框选挂位</span>
         <span class="legend-item"><i class="sw sw-safe"></i>登记且现行实测全程不晒</span>
         <span class="legend-item"><i class="sw sw-move"></i>登记但需挪（待挪）</span>
+        <span class="legend-item"><i class="sw sw-pending"></i>登记等待回执</span>
+        <span class="legend-item"><i class="sw sw-rejected"></i>登记被拒收</span>
         <span class="legend-note">擦边（仅边线/角点接触）不计为直晒</span>
       </div>
     </section>
@@ -118,6 +120,19 @@
           <button type="button" class="btn btn-success" id="registerBtn" disabled>登记挂位</button>
         </div>
         <div class="msg" id="registerMsg" role="status" aria-live="polite"></div>
+        <p class="hint">确认登记时会记下<b>本笔的名称与坐标快照</b>。上一笔等待回执期间，
+          可继续框选别处、核对并确认另一笔登记；同一名称和坐标已有一笔在等回执时，
+          重复确认不会再发新请求。</p>
+      </section>
+
+      <section class="card card-receipts" id="receiptCard">
+        <div class="card-head">
+          <h2>登记回执 <span class="muted" id="receiptHint">（按挂位逐笔跟踪状态）</span></h2>
+          <span class="count-badge" id="receiptCount">0</span>
+        </div>
+        <div id="receiptList" class="receipt-list"></div>
+        <p class="hint">每笔按挂位显示状态：<b>等待回执</b> / <b>已登记</b> / <b>已拒收</b>（附拒收原因）。
+          回执到达时只更新本笔，不影响别处的草稿与核对结论。</p>
       </section>
 
       <section class="card card-tomove" id="tomoveCard">

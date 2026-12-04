@@ -16,9 +16,10 @@ const layerGrid = makeLayer("layerGrid");
 const layerTraj = makeLayer("layerTraj");
 const layerSpots = makeLayer("layerSpots");
 const layerPositions = makeLayer("layerPositions");
+const layerEntries = makeLayer("layerEntries");
 const layerSweep = makeLayer("layerSweep");
 const layerSelection = makeLayer("layerSelection");
-[layerGrid, layerTraj, layerSpots, layerPositions, layerSweep, layerSelection]
+[layerGrid, layerTraj, layerSpots, layerPositions, layerEntries, layerSweep, layerSelection]
   .forEach((g) => svg.appendChild(g));
 
 let state = null;        // /api/state 的 state
@@ -30,6 +31,16 @@ let drag = null;
 let scrubT = null;
 let playing = false;
 let rafId = null;
+
+/* 连续登记队列：每个挂位一笔，按确认时间排序。
+ * entry = {
+ *   key, seq, name, rect:{x,y,w,h}, status:"pending"|"registered"|"rejected",
+ *   reason, positionId, activeVersion, periods, totalSunLabel, submittedAt
+ * } */
+let entries = [];
+let entrySeq = 0;
+// /api/positions 列表请求的版本号：迟到的旧清单不能盖掉较新的清单。
+let positionsReqSeq = 0;
 
 /* ------------------------------------------------------------------ */
 /* 工具                                                                */
@@ -54,6 +65,123 @@ function fmtClock(t) {
   const pad = (n) => String(n).padStart(2, "0");
   return `${pad(h)}:${pad(m)}:${pad(s)}`;
 }
+
+/* ------------------------------------------------------------------ */
+/* 连续登记队列                                                          */
+/* ------------------------------------------------------------------ */
+
+function rectKey(rect) {
+  // 与后端 1e-6 墙界容差同量级，规范化后再比较，避免浮点尾差绕过去重。
+  const n = (v) => Math.round(Number(v) * 1e6) / 1e6;
+  return [n(rect.x), n(rect.y), n(rect.w), n(rect.h)].join(",");
+}
+
+function entryKey(name, rect) {
+  return `${name.trim()}@${rectKey(rect)}`;
+}
+
+function pendingEntryFor(name, rect) {
+  const key = entryKey(name, rect);
+  return entries.find((e) => e.status === "pending" && e.key === key) || null;
+}
+
+function renderEntriesLayer() {
+  let html = "";
+  for (const e of entries) {
+    if (e.status === "registered") continue; // 已登记的由 layerPositions 权威绘制
+    const x = e.rect.x * U, y = e.rect.y * U, w = e.rect.w * U, h = e.rect.h * U;
+    const rejected = e.status === "rejected";
+    const stroke = rejected ? "#b91c1c" : "#7c3aed";
+    const fill = rejected ? "rgba(185,28,28,0.12)" : "rgba(124,58,237,0.10)";
+    const dash = rejected ? "4 3" : "7 4";
+    const label = rejected ? `拒收 · ${shortName(e.name)}` : `等待 · ${shortName(e.name)}`;
+    html += `<g data-entry-seq="${e.seq}">
+      <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="2.5"
+        fill="${fill}" stroke="${stroke}" stroke-width="2.2"
+        stroke-dasharray="${dash}"/>
+      <text x="${x + 4}" y="${Math.max(13, y - 5)}" font-size="11" font-weight="800"
+        fill="${stroke}" stroke="#fffdf7" stroke-width="3" paint-order="stroke">${esc(label)}</text>
+    </g>`;
+  }
+  layerEntries.innerHTML = html;
+}
+
+function renderReceipts() {
+  const box = $("receiptList");
+  const badge = $("receiptCount");
+  badge.textContent = String(entries.length);
+  const pending = entries.filter((e) => e.status === "pending").length;
+  const rejected = entries.filter((e) => e.status === "rejected").length;
+  badge.className = `count-badge ${pending || rejected ? "danger" : "ok"}`;
+  $("receiptHint").textContent =
+    `（等待 ${pending} · 已登记 ${entries.length - pending - rejected} · 拒收 ${rejected}）`;
+
+  if (!entries.length) {
+    box.innerHTML =
+      '<p class="placeholder">还没有确认过登记：先框选挂位、核对通过后填写名称并点「登记挂位」。</p>';
+    return;
+  }
+
+  box.innerHTML = entries
+    .slice()
+    .reverse()
+    .map((e) => {
+      const tag =
+        e.status === "pending"
+          ? '<span class="tag tag-pending">⏳ 等待回执</span>'
+          : e.status === "registered"
+            ? '<span class="tag tag-reg">✅ 已登记</span>'
+            : '<span class="tag tag-rej">⛔ 已拒收</span>';
+      const reason =
+        e.status === "rejected" && e.reason
+          ? `<div class="entry-reason"><b>拒收原因：</b>${esc(e.reason)}</div>`
+          : "";
+      const periods =
+        e.status === "rejected" && e.periods && e.periods.length
+          ? periodsHtml(e.periods, true)
+          : "";
+      const locBtn =
+        e.status === "registered" && e.positionId != null
+          ? `<button type="button" class="btn-link" data-action="locate" data-id="${e.positionId}">📍 在图上定位</button>`
+          : "";
+      const retrialBtn =
+        e.status === "rejected"
+          ? `<button type="button" class="btn-link" data-action="retrial" data-seq="${e.seq}">🧪 载入试挂面板调整</button>`
+          : "";
+      return `
+      <div class="entry-card entry-${e.status}" data-entry-seq="${e.seq}">
+        <div class="pos-head">
+          <span class="pos-name">${esc(e.name)}</span>
+          ${tag}
+        </div>
+        <div class="pos-meta">
+          #${e.seq} 笔 · 左上角 (${e.rect.x}, ${e.rect.y}) · ${e.rect.w}×${e.rect.h}cm<br/>
+          确认于 ${esc(e.submittedAt)}${e.activeVersion != null ? ` · 回执依据 v${esc(e.activeVersion)}` : ""}
+        </div>
+        ${periods}
+        ${reason}
+        <div class="pos-actions">${locBtn}${retrialBtn}</div>
+      </div>`;
+    })
+    .join("");
+}
+
+function handleReceiptClick(ev) {
+  const btn = ev.target.closest("button[data-action]");
+  if (!btn) return;
+  if (btn.dataset.action === "retrial") {
+    const e = entries.find((q) => q.seq === Number(btn.dataset.seq));
+    if (!e) return;
+    trial = { ...e.rect };
+    syncTrialInputs();
+    runCheck();
+    $("trialCard").scrollIntoView({ behavior: "smooth", block: "center" });
+  } else if (btn.dataset.action === "locate") {
+    // 复用已登记清单的定位逻辑。
+    handleListClick(ev);
+  }
+}
+$("receiptList").addEventListener("click", handleReceiptClick);
 
 async function api(path, options = {}) {
   const res = await fetch(path, {
@@ -244,6 +372,7 @@ function renderWall() {
   renderGrid();
   renderTrajectoryAndSpots();
   renderPositionsLayer();
+  renderEntriesLayer();
   renderSelection();
   const slider = $("timeScrub");
   slider.min = String(state.range.start);
@@ -543,33 +672,94 @@ $("checkBtn").addEventListener("click", runCheck);
   $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") runCheck(); });
 });
 
+function nowLabel() {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 $("registerBtn").addEventListener("click", async () => {
   if (!trial || !checkResult || checkResult.sunlit) return;
   const btn = $("registerBtn");
   const msgEl = $("registerMsg");
-  const name = $("regName").value.trim() || `挂位（${trial.x},${trial.y}）`;
-  btn.disabled = true;
-  setMsg(msgEl, "info", "正在登记…");
+  const nameInput = $("regName");
+  const name = nameInput.value.trim() || `挂位（${trial.x},${trial.y}）`;
+  // 确认时记下“本笔”的名称与坐标快照：之后改草稿/框选别处都不影响本笔。
+  const rectSnapshot = { ...trial };
+
+  // 同一名称和坐标还有一笔在等回执 -> 重新核对也不能再发一笔。
+  const dup = pendingEntryFor(name, rectSnapshot);
+  if (dup) {
+    setMsg(
+      msgEl,
+      "info",
+      `「${name}」在 (${rectSnapshot.x}, ${rectSnapshot.y}) 已有一笔等待回执（第 ${dup.seq} 笔），未重复提交。`
+    );
+    return;
+  }
+
+  const entry = {
+    key: entryKey(name, rectSnapshot),
+    seq: ++entrySeq,
+    name,
+    rect: rectSnapshot,
+    status: "pending",
+    reason: null,
+    positionId: null,
+    activeVersion: null,
+    periods: null,
+    totalSunLabel: null,
+    submittedAt: nowLabel(),
+  };
+  entries.push(entry);
+  // 一笔确认后立即清空名称框，允许给下一处挂位填名字（旧实现要等成功回执才清）。
+  nameInput.value = "";
+  setMsg(msgEl, "info", `第 ${entry.seq} 笔「${name}」已确认，等待回执期间可继续核对、登记别处。`);
+  renderReceipts();
+  renderEntriesLayer();
+  btn.disabled = !(checkResult && !checkResult.sunlit);
+
+  let registered = false;
   try {
     const r = await api("/api/positions", {
       method: "POST",
-      body: JSON.stringify({ name, ...trial }),
+      body: JSON.stringify({ name, ...rectSnapshot }),
     });
-    setMsg(msgEl, "ok", r.message);
-    $("regName").value = "";
-    highlightId = r.position ? r.position.id : highlightId;
-    await loadPositions();
-    renderPositionsLayer();
+    // 回执只更新本笔；别处的草稿（trial/checkResult）与核对结论原样保留。
+    entry.status = "registered";
+    entry.positionId = r.position ? r.position.id : null;
+    entry.activeVersion = r.position ? r.position.active_version : null;
+    setMsg(msgEl, "ok", `第 ${entry.seq} 笔：${r.message}`);
+    highlightId = entry.positionId ?? highlightId;
+    renderReceipts();
+    renderEntriesLayer();
+    registered = true;
   } catch (err) {
+    entry.status = "rejected";
+    entry.activeVersion = err.body ? err.body.active_version ?? null : null;
     if (err.status === 422 && err.body && err.body.code === "SUNLIT_REJECTED") {
-      renderCheckResult(err.body);
-      setMsg(msgEl, "err", err.body.error);
+      // 被拒原因与直晒时段记录在本笔上，不改动当前试挂面板的核对结论。
+      entry.reason = err.body.error;
+      entry.periods = err.body.periods || [];
+      entry.totalSunLabel = err.body.total_sun_label || null;
+      setMsg(msgEl, "err", `第 ${entry.seq} 笔登记被拒收：${err.body.error}`);
     } else {
-      setMsg(msgEl, "err", `登记失败：${err.message}`);
+      entry.reason = `登记请求失败：${err.message}`;
+      setMsg(msgEl, "err", `第 ${entry.seq} 笔${entry.reason}`);
     }
-  } finally {
-    btn.disabled = !(checkResult && !checkResult.sunlit);
+    renderReceipts();
+    renderEntriesLayer();
   }
+  // 清单刷新失败不改变本笔回执结论；序号守卫保证旧清单不会盖掉新记录。
+  if (registered) {
+    try {
+      await loadPositions();
+    } catch (listErr) {
+      setMsg(msgEl, "err", `第 ${entry.seq} 笔已登记，但清单刷新失败：${listErr.message}（可点顶栏徽标重试）`);
+    }
+  }
+  // 不重置按钮：是否可登记只取决于当前草稿最新核对结论，与回执时序无关。
+  btn.disabled = !(checkResult && !checkResult.sunlit);
 });
 
 /* ------------------------------------------------------------------ */
@@ -644,7 +834,14 @@ $("positionList").addEventListener("click", handleListClick);
 /* ------------------------------------------------------------------ */
 
 async function loadPositions() {
+  // 每次拉取带单调序号；若返回时已有更新的清单请求在途/已返回，丢弃这份旧清单，
+  // 避免“迟到的旧清单盖掉新登记”。
+  const reqSeq = ++positionsReqSeq;
   const r = await api("/api/positions");
+  if (reqSeq !== positionsReqSeq) {
+    // 已被更新的请求取代：不写全局 positions，也不重绘。
+    return;
+  }
   positions = r.positions;
   renderLists();
   renderPositionsLayer();
@@ -658,6 +855,7 @@ async function loadState() {
   $("versionBadge").title = "点击刷新现行实测与清单";
   fillMeasureForm(state);
   renderWall();
+  renderReceipts();
   await loadPositions();
   if (trial) runCheck();
 }

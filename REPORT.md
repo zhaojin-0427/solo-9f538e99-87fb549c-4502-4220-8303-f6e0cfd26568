@@ -170,3 +170,74 @@ NODE_PATH=<playwright-node_modules> BASE_URL=http://127.0.0.1:8000 node scripts/
 ```
 
 手工体验主线：打开页面即见 v1 演示数据 → 在墙图中部拖框（约 150,120 到 230,180）看到 `09:06:40–10:13:20` 且不能登记 → 改框右下角 `(300,180,80×60)` 核对通过并登记 → 在右侧校正表把 5 行测点改成报告 2.5 的 v2 数据并提交 → 待挪清单出现 A-01 `09:50:00–10:20:00` → 故意把两行时刻改成相同值提交，看到失败提示且页面仍是 v2。
+
+---
+
+# 连续登记缺陷修复（2026-12-04 增量交付）
+
+## 6. 修复的问题（对照题面）
+
+| # | 题面描述的缺陷/要求 | 根因 | 修复 |
+| --- | --- | --- | --- |
+| 1 | 上一笔等回执时要能给下一处挂位填名字；旧实现一笔登记成功才清空名字、被拒还会把下一处标成不能登记 | 登记按钮在 `await` 回执期间整体 `disabled`；名称框在成功回执后才清；422 时用被拒结果调 `renderCheckResult` 覆盖了当前草稿的核对结论 | 确认即快照入队并**立即清空名称框**；登记按钮的可用性只绑定“当前草稿最新核对结论”，与在途回执解耦；422 只更新本笔回执，不再触碰试挂面板 |
+| 2 | 确认时记下本笔名称和坐标，等待期间可核对并确认别处 | 旧实现只有单一 `trial`/`checkResult`，登记请求直接闭包引用可变草稿 | 新增登记队列 `entries`，确认时把 `{name, rect}` **快照**成独立 entry，后续改草稿不影响在途笔 |
+| 3 | 同一名称+坐标还有一笔在等回执时，重新核对也不能再发一笔 | 旧实现无在途去重 | `pendingEntryFor()` 按 `名称@规范化坐标` 查找 `pending` 笔；命中则提示并拦截，不发请求；坐标按 1e-6 规范化，避免浮点尾差绕过 |
+| 4 | 网页按挂位显示每笔：等待 / 已登记 / 已拒收，并说明拒收原因 | 旧实现只有一条瞬时 `registerMsg`，无逐笔状态 | 新增「登记回执」面板（三态徽标+计数+拒收原因+直晒时段），墙面新增等待（紫虚线）/拒收（红虚线）图层与图例 |
+| 5 | 收到回执时保留另一处的草稿和核对结论 | 旧实现回执处理会重绘全局核对结论 | 回执 `then/catch` 只写对应 entry；`trial`、`checkResult`、试挂输入框原样保留（前端测试逐字段断言） |
+| 6 | 两笔都成功时清单须保留两条，迟到的旧清单不能盖掉新记录 | 每次登记成功都无条件 `positions = 响应`，慢响应会回滚列表 | `loadPositions()` 引入单调请求序号 `positionsReqSeq`，响应返回时若不是最新请求即丢弃；旧清单永不覆盖新清单 |
+
+## 7. 改动文件
+
+- `app/static/app.js`（主要改动）
+  - 新增登记队列：`entries/entrySeq`、`rectKey/entryKey/pendingEntryFor`、`renderReceipts/renderEntriesLayer`、`nowLabel`；
+  - 重写登记按钮处理：确认即快照入队、名称即清、在途不阻塞、去重拦截、回执只改本笔、清单刷新与登记结论分离；
+  - `loadPositions()` 加请求序号守卫，丢弃迟到旧清单；
+  - 新增 SVG 图层 `layerEntries`，并在 `renderWall` 中挂载。
+- `app/templates/index.html`：新增「登记回执」卡片（`#receiptCard/#receiptList/#receiptCount`）与墙面图例（等待/拒收）。
+- `app/static/styles.css`：回执卡片、三态标签、拒收原因、等待/拒收图例样式。
+- `app/db.py` + `app/__init__.py`：新增 `configure_db_path()`，应用工厂注入的显式 DB 路径优先于 `WALL_DB` 环境变量。**这是顺带修复的真实缺陷**——此前测试用 `create_app(db_path=...)` 建的库与路由无参 `db.connect()` 实际访问的库可能不是同一个（环境变量会覆盖显式参数）；生产路径（不传参）行为完全不变。
+- `tests/test_api.py`：新增 `ConcurrentRegistrationTest`（2 例）——8 笔安全位并发登记全部 201 且一条不丢、5 笔晒位并发登记全部 422 且零入库。
+- `scripts/frontend_registration_test.cjs`（新增）：jsdom + 可控假 fetch 的前端竞态复测，5 场景 37 断言。
+- `README.md`：补充连续登记/回执面板说明与新测试入口。
+
+## 8. 实测结果（本环境真实执行）
+
+环境：Python 3.11.2 + Flask 3.0.3（venv 位于 `/tmp/wallvenv`）、Node v22.23.4、jsdom 25（装在仓库外 `/tmp/pwui`）。
+
+```
+# 1) 后端单元 + 集成（几何 14 + API 流程 10 + 并发登记 2）
+python -m unittest discover -s tests
+Ran 26 tests in 0.102s — OK
+
+# 2) 前端连续登记竞态复测（jsdom，假 fetch 精确控制回执时序）
+node scripts/frontend_registration_test.cjs
+== 前端连续登记复测：37/37 通过 ==
+  场景 A 连续登记：等待期可确认第二处、名称即清、回执只改本笔、草稿/核对结论保留（16 断言）
+  场景 B 回执倒序：先放新清单(4条)再放旧清单(3条)，旧清单被丢弃，两条新登记都在
+  场景 C 422 拒收：本笔标拒收+原因+时段，当前草稿与可登记状态不变，拒收不触发清单 GET（9 断言）
+  场景 D 在途去重：同名同坐标重复确认不再发 POST；换名/换坐标视为新笔；回执后可再发（8 断言）
+  场景 E 三态计数：等待/已登记/已拒收计数与排序正确（4 断言）
+
+# 3) HTTP 24 步关键流程，服务用 Dockerfile 同款 Gunicorn 命令启动
+#    gunicorn -w 1 -k gthread --threads 8 --timeout 60 --graceful-timeout 30 -b ... wsgi:app
+python scripts/http_flow.py --base http://127.0.0.1:8012
+== 结果：24 通过 / 0 失败 ==
+
+# 4) 948 请求并发校正/查询
+python scripts/concurrency_check.py --base http://127.0.0.1:8011
+校正成功 40 次；核对 300 次；总请求 948；错误 0；锁错误 0；最终版本 v41 与预期一致
+
+# 5) 静态检查
+node --check app/static/app.js — OK
+python -m compileall app tests scripts wsgi.py — 全部通过
+```
+
+开发过程中前端复测还真实抓到一个回归：删除 `lastPositionsRespSeq` 变量声明时漏删其赋值行，导致 `loadPositions()` 必抛 `ReferenceError`（Promise 吞错，页面清单静默不刷新）。该问题由场景 A 的清单断言捕获并已修复，回归后 37/37 通过。
+
+## 9. 待补项与环境限制
+
+1. **Docker Compose 未能在本环境实跑**：无 `docker`/`podman`/`nerdctl` 可执行文件、无 socket、无 root（`apt` 源也不可用）。`docker-compose.yml`/`Dockerfile`/`docker-entrypoint.sh` 本次未改动且保持自洽；已用**与 Dockerfile CMD 完全相同的 Gunicorn 命令 + 命名卷等价的 `WALL_DB` 路径**跑通 health/24 步流程/948 并发。需在有 Docker 的机器执行 `docker compose up --build` 后访问 <http://localhost:8000> 做最终确认。
+2. **真实 Chromium 走查未能执行**：Playwright 的 Chromium 二进制可下载，但运行所需系统库（libnss3/libgbm1/libatk 等）本机完全缺失且无法安装。改用 jsdom 加载**真实 index.html + 真实 app.js** 做 DOM 级复测，覆盖了全部要求的竞态时序；但 jsdom 不执行布局/渲染，像素级外观与真实拖框手势仍建议在有浏览器的环境用 `scripts/browser_smoke.cjs` 复核（该脚本选择器与新 UI 兼容，无需改动）。
+3. 去重判定目前在前端按“在途 pending 笔”进行；后端 `POST /api/positions` 仍允许同名同坐标的重复登记（业务上同名挂位多次登记未必非法，故未加唯一约束）。若后续要求服务端也拒绝在途重复，需要引入请求幂等键（client token）而非简单加库约束。
+4. 回执面板的 entry 仅保存在页面内存，刷新页面后“等待/拒收”笔不再显示（已登记的仍在服务端清单中）。题面未要求持久化在途回执；如需跨刷新保留，可把 entry 落到 `localStorage` 或后端建回执表。
+5. 未执行 git commit（用户未要求）；当前仓库索引在会话开始前即处于“全量删除+未跟踪”的异常状态，本次仅修改工作树文件，未改变该状态。

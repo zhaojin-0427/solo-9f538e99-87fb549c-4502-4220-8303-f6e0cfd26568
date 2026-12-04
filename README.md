@@ -53,9 +53,16 @@ gunicorn -w 1 -k gthread --threads 8 -b 0.0.0.0:8000 wsgi:app
      面板手填坐标后点「核对」。
 3. 核对结果列出每段直晒的起止时刻与时长；全程无正面积相交时才出现
    名称输入框与「登记挂位」按钮。
-4. **待挪清单**实时列出当前现行实测下被晒的已登记位置及时段；点「在图上定位」
+4. **连续登记与登记回执**：点「登记挂位」确认时即记下本笔的**名称与坐标快照**，
+   名称框立即清空，可马上给下一处挂位填名字。上一笔等待回执期间，可继续框选、
+   核对并确认别处的登记，互不阻塞。「登记回执」面板按挂位逐笔显示
+   **⏳ 等待回执 / ✅ 已登记 / ⛔ 已拒收** 三态；拒收笔附拒收原因与直晒时段，
+   可一键载回试挂面板调整。同一名称和坐标若已有一笔在等回执，重复确认（含重新
+   核对后再点）不会再发请求。回执到达只更新本笔，别处的草稿与核对结论原样保留；
+   清单请求带单调序号，迟到的旧清单不会盖掉含新记录的新清单。
+5. **待挪清单**实时列出当前现行实测下被晒的已登记位置及时段；点「在图上定位」
    高亮，点「以此位试挂核对」可把该矩形载入试挂面板调整。
-5. 顶栏版本徽标显示现行实测版本，点击可手动刷新。
+6. 顶栏版本徽标显示现行实测版本，点击可手动刷新。
 
 ## 核对算法
 
@@ -131,10 +138,14 @@ curl -s -X POST http://localhost:8000/api/correct \
 ## 测试与走查
 
 ```bash
-python3 -m unittest discover -s tests -v     # 几何 14 例 + API 流程 10 例
+python3 -m unittest discover -s tests -v     # 几何 14 例 + API 流程 12 例（含并发连续登记）
 python3 scripts/http_flow.py --base http://127.0.0.1:8010   # 对运行中的服务走 24 步关键流程
 python3 scripts/concurrency_check.py --base http://127.0.0.1:8011  # 948 请求并发校正/查询
 node --check app/static/app.js               # 前端语法检查
+# 连续登记的前端竞态复测（jsdom + 可控假 fetch，37 项断言）：
+#   场景 A 连续登记/草稿隔离、场景 B 回执倒序旧清单不覆盖、
+#   场景 C 422 拒收保留草稿与原因、场景 D 同名同坐标在途去重、场景 E 三态计数
+NODE_PATH=/path/to/node_modules node scripts/frontend_registration_test.cjs
 # 可选：真实 Chromium 走查（需自行 npm i playwright 并 npx playwright install chromium）
 # NODE_PATH=/path/to/node_modules BASE_URL=http://127.0.0.1:8013 node scripts/browser_smoke.cjs
 ```

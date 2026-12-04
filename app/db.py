@@ -17,10 +17,25 @@ from typing import Any
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_DB_PATH = os.path.join(ROOT_DIR, "data", "wall.db")
 
+# 应用工厂注入的显式路径（测试/多库隔离）；None 时回退到环境变量/默认路径。
+_configured_db_path: str | None = None
+
 
 def get_db_path() -> str:
-    """当前生效的 SQLite 路径（每次调用读取环境变量，便于测试/部署覆盖）。"""
+    """当前生效的 SQLite 路径。
+
+    优先级：``configure_db_path()`` 注入的应用配置路径（测试/多库隔离用）
+    > ``WALL_DB`` 环境变量 > 模块默认路径。
+    """
+    if _configured_db_path:
+        return _configured_db_path
     return os.environ.get("WALL_DB", DEFAULT_DB_PATH)
+
+
+def configure_db_path(db_path: str | None) -> None:
+    """由应用工厂在启动时注入显式数据库路径（优先级高于环境变量）。"""
+    global _configured_db_path
+    _configured_db_path = db_path
 
 
 # 向后兼容的模块级默认值；新代码请使用 connect()/init_db() 的默认解析。
@@ -105,7 +120,11 @@ SEED_SET: dict[str, Any] = {
 
 
 def connect(db_path: str | None = None) -> sqlite3.Connection:
-    """打开一个带合理并发参数的 SQLite 连接（行工厂为 Row）。"""
+    """打开一个带合理并发参数的 SQLite 连接（行工厂为 Row）。
+
+    显式传入的 ``db_path`` 优先（测试/多库场景需要）；未传入时才读 ``WALL_DB``
+    环境变量，最后落到模块默认路径。
+    """
     path = db_path or get_db_path()
     conn = sqlite3.connect(path, timeout=10.0, isolation_level=None)
     conn.row_factory = sqlite3.Row

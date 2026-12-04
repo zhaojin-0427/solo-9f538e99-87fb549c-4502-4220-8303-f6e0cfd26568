@@ -3,12 +3,13 @@
 覆盖关键业务流程：
 健康检查 -> 现行实测 -> 试挂（晒/不晒/擦边）-> 登记闸门 ->
 无效校正失败沿用原实测 -> 有效校正切换 -> 待挪清单按同一份现行实测派生 ->
-重启式重建 app 后数据仍在。
+重启式重建 app 后数据仍在 -> 多笔并发登记全部保留（连续登记的服务端基础）。
 """
 
 import json
 import os
 import tempfile
+import threading
 import unittest
 
 _TMP = tempfile.mkdtemp(prefix="wall-api-test-")
@@ -196,6 +197,91 @@ class ApiFlowTest(unittest.TestCase):
         self.assertEqual(len(positions), 3)
         tomove = c2.get("/api/tomove").get_json()
         self.assertEqual(tomove["count"], 2)  # A-01 + 测试安全位 T1
+
+
+class ConcurrentRegistrationTest(unittest.TestCase):
+    """连续登记的服务端基础：多笔在途登记并发到达时，每一笔都必须独立落库，
+    清单按 id 保留全部记录，不允许后写覆盖/丢失先写。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.mkdtemp(prefix="wall-concurrent-test-")
+        cls.db_path = os.path.join(cls._tmp, "concurrent.db")
+        cls.app = create_app(db_path=cls.db_path)
+        cls.client = cls.app.test_client()
+
+    def test_11_concurrent_safe_registrations_all_persisted(self):
+        # 种子库有 2 条登记；再并发登记 8 个互不重叠的安全位。
+        # v1 光斑沿左下->右上移动，墙右下条带（x≥240、y≥210）全程不晒；
+        # 每位宽 16cm、间隔 2cm，末位右边界 366+16=382 ≤ 墙宽 400。
+        payloads = [
+            {"name": f"并发位 C{i:02d}", "x": 240 + i * 18, "y": 210.0,
+             "w": 16.0, "h": 30.0}
+            for i in range(8)
+        ]
+        # 先确认这些位置按 v1 确实全程不晒（否则测试前提不成立）。
+        for p in payloads:
+            r = self.client.post(
+                "/api/check",
+                json={k: p[k] for k in ("x", "y", "w", "h")},
+            )
+            self.assertEqual(r.status_code, 200, p)
+            self.assertFalse(r.get_json()["sunlit"], p)
+
+        results = []
+        errors = []
+
+        def worker(payload):
+            try:
+                resp = self.client.post("/api/positions", json=payload)
+                results.append((resp.status_code, resp.get_json()))
+            except Exception as exc:  # pragma: no cover - 并发异常应直接暴露
+                errors.append(repr(exc))
+
+        threads = [threading.Thread(target=worker, args=(p,)) for p in payloads]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), len(payloads))
+        self.assertTrue(all(status == 201 for status, _ in results), results)
+
+        r = self.client.get("/api/positions")
+        positions = r.get_json()["positions"]
+        # 2 条种子 + 8 笔并发 = 10 条，一条都不能少（对应“两笔都成功须保留两条”）。
+        self.assertEqual(len(positions), 10)
+        names = [p["name"] for p in positions]
+        for p in payloads:
+            self.assertIn(p["name"], names)
+        self.assertEqual(len(set(names)), len(names))  # 无重复行
+        ids = [p["id"] for p in positions]
+        self.assertEqual(ids, sorted(ids))  # 清单按 id 稳定排序
+
+    def test_12_concurrent_sunlit_rejections_persist_nothing(self):
+        # 并发晒位登记全部 422，且不会写入任何新记录。
+        before = len(self.client.get("/api/positions").get_json()["positions"])
+        payloads = [
+            {"name": f"并发晒位 S{i}", **SUN_RECT, "x": SUN_RECT["x"] + i}
+            for i in range(5)
+        ]
+        statuses = []
+
+        def worker(payload):
+            resp = self.client.post("/api/positions", json=payload)
+            statuses.append((resp.status_code, resp.get_json().get("code")))
+
+        threads = [threading.Thread(target=worker, args=(p,)) for p in payloads]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(len(statuses), len(payloads))
+        self.assertTrue(all(s == (422, "SUNLIT_REJECTED") for s in statuses), statuses)
+        after = len(self.client.get("/api/positions").get_json()["positions"])
+        self.assertEqual(after, before)  # 被拒一笔都不入库
 
 
 if __name__ == "__main__":
